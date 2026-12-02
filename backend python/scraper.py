@@ -1,14 +1,11 @@
-
 import logging
+import time
 from datetime import datetime, timezone
 from urllib.parse import urljoin, urldefrag
 
 import requests
 from bs4 import BeautifulSoup
 from sqlalchemy import select
-
-from urllib.parse import urljoin
-from bs4 import BeautifulSoup
 
 from database import (
     Base,
@@ -20,7 +17,10 @@ from database import (
 )
 
 BASE_URL = "https://bwa.wroc.pl/"
-EVENTS_URL = urljoin(BASE_URL, "wydarzenia/")
+ARCHIVE_URLS = [
+    urljoin(BASE_URL, "wydarzenia/"),
+    urljoin(BASE_URL, "wydarzenia-minione/"),
+]
 
 HEADERS = {
     "User-Agent": (
@@ -99,21 +99,37 @@ def parse_date(soup, itemprop):
 
 
 def extract_event_links():
-    """Zbiera unikalne adresy podstron wydarzeń."""
-    soup = get_soup(EVENTS_URL)
+    """Zbiera unikalne adresy podstron wydarzeń z aktualnych i archiwalnych list."""
     links = set()
 
-    for anchor in soup.select("a[href]"):
-        href = anchor.get("href", "")
-        absolute_url = urljoin(BASE_URL, href)
-        absolute_url, _ = urldefrag(absolute_url)
+    for base_archive in ARCHIVE_URLS:
+        page = 1
+        while page <= 50:
+            url = base_archive if page == 1 else f"{base_archive}?_paged={page}"
+            try:
+                soup = get_soup(url)
+            except requests.HTTPError:
+                break
 
-        # Ograniczamy się do podstron wydarzeń w domenie BWA.
-        if (
-            absolute_url.startswith(BASE_URL)
-            and "/wydarzenie/" in absolute_url
-        ):
-            links.add(absolute_url.rstrip("/") + "/")
+            before = len(links)
+
+            for anchor in soup.select("a[href]"):
+                href = anchor.get("href", "")
+                absolute_url = urljoin(BASE_URL, href)
+                absolute_url, _ = urldefrag(absolute_url)
+
+                # Ograniczamy się do podstron wydarzeń w domenie BWA.
+                if (
+                    absolute_url.startswith(BASE_URL)
+                    and "/wydarzenie/" in absolute_url
+                ):
+                    links.add(absolute_url.rstrip("/") + "/")
+
+            if len(links) == before:
+                break
+
+            page += 1
+            time.sleep(0.4)
 
     logging.info("Znaleziono %d linków", len(links))
     return sorted(links)
