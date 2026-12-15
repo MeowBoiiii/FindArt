@@ -1,5 +1,6 @@
 import logging
 import time
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from urllib.parse import urljoin, urldefrag
 
@@ -17,9 +18,11 @@ from database import (
 )
 
 BASE_URL = "https://bwa.wroc.pl/"
-ARCHIVE_URLS = [
-    urljoin(BASE_URL, "wydarzenia/"),
-    urljoin(BASE_URL, "wydarzenia-minione/"),
+SITEMAP_INDEX_URL = urljoin(BASE_URL, "sitemap_index.xml")
+
+# Lista awaryjna – jeśli sitemap_index.xml się zmieni lub będzie niedostępny.
+FALLBACK_EVENT_SITEMAPS = [
+    urljoin(BASE_URL, f"event-sitemap{i}.xml") for i in range(1, 5)
 ]
 
 HEADERS = {
@@ -60,17 +63,12 @@ def parse_date(soup, itemprop):
     <time itemprop="startDate"
           datetime="2026-10-09T18:00:00+02:00">
     """
-    element = soup.find(
-        attrs={"itemprop": itemprop}
-    )
+    element = soup.find(attrs={"itemprop": itemprop})
 
     if not element:
         return None
 
-    value = (
-        element.get("content")
-        or element.get("datetime")
-    )
+    value = element.get("content") or element.get("datetime")
 
     if not value:
         return None
@@ -78,8 +76,6 @@ def parse_date(soup, itemprop):
     try:
         parsed = datetime.fromisoformat(value)
 
-        # Odrzucamy daty bez informacji o strefie,
-        # aby nie przypisywać im arbitralnie UTC.
         if parsed.tzinfo is None:
             logging.warning(
                 "Data bez strefy czasowej: %s = %s",
@@ -98,40 +94,95 @@ def parse_date(soup, itemprop):
         return None
 
 
+def _get_event_sitemap_urls():
+    """
+    Odkrywa listę plików sitemap zawierających podstrony wydarzeń.
+    Najpierw próbuje odczytać sitemap_index.xml, a jeśli się nie uda
+    lub nie znajdzie żadnych pasujących plików, wraca do znanej
+    listy event-sitemap1..4.xml.
+    """
+    discovered = []
+
+    try:
+        response = session_http.get(SITEMAP_INDEX_URL, timeout=30)
+        response.raise_for_status()
+        root = ET.fromstring(response.content)
+        ns = {"ns": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+
+        for loc in root.findall(".//ns:loc", ns):
+            url = (loc.text or "").strip()
+            if "event-sitemap" in url and url.endswith(".xml"):
+                discovered.append(url)
+    except (requests.RequestException, ET.ParseError) as exc:
+        logging.warning(
+            "Nie udało się odczytać sitemap_index.xml (%s), "
+            "użyję znanej listy plików event-sitemap*.xml",
+            exc,
+        )
+
+    if not discovered:
+        discovered = list(FALLBACK_EVENT_SITEMAPS)
+
+    return discovered
+
+
 def extract_event_links():
-    """Zbiera unikalne adresy podstron wydarzeń z aktualnych i archiwalnych list."""
+    """
+    Zbiera unikalne linki do wydarzeń z plików sitemap.
+
+    Sitemapy zawierają pełną historię (wszystkie wydarzenia),
+    co pozwala ominąć ograniczenie paginacji AJAX (FacetWP)
+    na stronach /wydarzenia/ i /wydarzenia-minione/ – tam
+    kolejne strony doładowują się przez JavaScript, więc
+    tradycyjne ?_paged=2 zwraca te same 13 kafelków.
+    """
+    sitemap_urls = _get_event_sitemap_urls()
+    logging.info(
+        "Sprawdzam %d plików sitemap wydarzeń",
+        len(sitemap_urls),
+    )
+
     links = set()
+    ns = {"ns": "http://www.sitemaps.org/schemas/sitemap/0.9"}
 
-    for base_archive in ARCHIVE_URLS:
-        page = 1
-        while page <= 50:
-            url = base_archive if page == 1 else f"{base_archive}?_paged={page}"
-            try:
-                soup = get_soup(url)
-            except requests.HTTPError:
-                break
+    for sitemap_url in sitemap_urls:
+        try:
+            response = session_http.get(sitemap_url, timeout=30)
+            response.raise_for_status()
+            root = ET.fromstring(response.content)
 
-            before = len(links)
+            for loc in root.findall(".//ns:loc", ns):
+                url = (loc.text or "").strip()
+                if not url:
+                    continue
 
-            for anchor in soup.select("a[href]"):
-                href = anchor.get("href", "")
-                absolute_url = urljoin(BASE_URL, href)
-                absolute_url, _ = urldefrag(absolute_url)
-
-                # Ograniczamy się do podstron wydarzeń w domenie BWA.
+                # Interesują nas tylko polskie podstrony wydarzeń.
+                # Wersje /en/ i /ua/ pomijamy – można to zmienić,
+                # jeśli chcesz zbierać też obcojęzyczne.
                 if (
-                    absolute_url.startswith(BASE_URL)
-                    and "/wydarzenie/" in absolute_url
+                    "/wydarzenie/" in url
+                    and "/en/" not in url
+                    and "/ua/" not in url
                 ):
-                    links.add(absolute_url.rstrip("/") + "/")
+                    links.add(url.rstrip("/") + "/")
 
-            if len(links) == before:
-                break
+        except (requests.RequestException, ET.ParseError) as exc:
+            logging.warning(
+                "Błąd pobierania sitemap %s: %s",
+                sitemap_url,
+                exc,
+            )
+            continue
 
-            page += 1
-            time.sleep(0.4)
+        time.sleep(0.4)
 
-    logging.info("Znaleziono %d linków", len(links))
+    if not links:
+        logging.warning(
+            "Nie znaleziono żadnych linków w sitemapach – "
+            "sprawdź, czy struktura BWA się nie zmieniła."
+        )
+
+    logging.info("Znaleziono %d linków z sitemap", len(links))
     return sorted(links)
 
 
@@ -140,29 +191,16 @@ def extract_gallery(soup):
     Pobiera lokalizację oznaczoną Schema.org.
     Nazwa i adres mogą być zapisane w elementach potomnych.
     """
-    location = soup.find(
-        attrs={"itemprop": "location"}
-    )
+    location = soup.find(attrs={"itemprop": "location"})
 
     if not location:
         return None
 
-    name_element = location.find(
-        attrs={"itemprop": "name"}
-    )
-    address_element = location.find(
-        attrs={"itemprop": "address"}
-    )
+    name_element = location.find(attrs={"itemprop": "name"})
+    address_element = location.find(attrs={"itemprop": "address"})
 
-    name = (
-        clean_text(name_element)
-        or location.get("content")
-    )
-
-    address = (
-        clean_text(address_element)
-        or location.get("content")
-    )
+    name = clean_text(name_element) or location.get("content")
+    address = clean_text(address_element) or location.get("content")
 
     if not name:
         name = clean_text(location)
@@ -218,7 +256,6 @@ def extract_event(url):
     """Pobiera podstawowe dane wydarzenia BWA."""
     soup = get_soup(url)
 
-    # Preferujemy metadane Open Graph.
     title = (
         get_meta(soup, prop="og:title")
         or clean_text(soup.find("h1"))
@@ -229,10 +266,7 @@ def extract_event(url):
         or get_meta(soup, prop="og:description")
     )
 
-    canonical = soup.find(
-        "link",
-        rel="canonical",
-    )
+    canonical = soup.find("link", rel="canonical")
 
     source_url = (
         urljoin(url, canonical["href"])
@@ -248,7 +282,6 @@ def extract_event(url):
     if image_url:
         image_url = urljoin(url, image_url)
 
-    # Data i lokalizacja wymagają elementów z body.
     start_date = parse_date(soup, "startDate")
     end_date = parse_date(soup, "endDate")
 
@@ -282,9 +315,7 @@ def get_or_create_gallery(db, data):
         return None
 
     gallery = db.scalar(
-        select(Gallery).where(
-            Gallery.name == data["name"]
-        )
+        select(Gallery).where(Gallery.name == data["name"])
     )
 
     if gallery is None:
@@ -292,8 +323,6 @@ def get_or_create_gallery(db, data):
         db.add(gallery)
         db.flush()
     else:
-        # Uzupełniamy brakujące dane, nie nadpisując
-        # istniejących wartości pustymi polami.
         for field in ("address", "city", "website_url"):
             if data.get(field) and not getattr(gallery, field):
                 setattr(gallery, field, data[field])
@@ -303,9 +332,7 @@ def get_or_create_gallery(db, data):
 
 def get_or_create_tag(db, name):
     """Pobiera istniejący tag lub tworzy nowy."""
-    tag = db.scalar(
-        select(Tag).where(Tag.name == name)
-    )
+    tag = db.scalar(select(Tag).where(Tag.name == name))
 
     if tag is None:
         tag = Tag(name=name)
@@ -331,7 +358,6 @@ def save_event(db, data):
         )
         db.add(event)
 
-    # Aktualizujemy pola pobrane ze strony.
     for field in (
         "title",
         "event_type",
@@ -348,7 +374,6 @@ def save_event(db, data):
     if gallery and gallery not in event.galleries:
         event.galleries.append(gallery)
 
-    # Dodajemy znalezione tagi, nie duplikując relacji.
     for tag_name in data["tags"]:
         tag = get_or_create_tag(db, tag_name)
 
@@ -358,6 +383,29 @@ def save_event(db, data):
     db.flush()
 
 
+def _event_is_archived(db, url):
+    """
+    Zwraca True, jeśli wydarzenie o podanym URL już istnieje w bazie
+    i ma end_date w przeszłości (czyli jest zakończone i nie powinno
+    się już zmieniać – można je pominąć przy kolejnych uruchomieniach).
+
+    end_date w bazie może być naive (gdy na stronie brakowało strefy
+    czasowej) albo aware – normalizujemy do UTC przed porównaniem.
+    """
+    event = db.scalar(
+        select(Exhibition).where(Exhibition.source_url == url)
+    )
+
+    if not event or not event.end_date:
+        return False
+
+    end_date = event.end_date
+    if end_date.tzinfo is None:
+        end_date = end_date.replace(tzinfo=timezone.utc)
+
+    return end_date < datetime.now(timezone.utc)
+
+
 def main():
     Base.metadata.create_all(engine)
 
@@ -365,6 +413,17 @@ def main():
 
     with SessionLocal() as db:
         for index, url in enumerate(links, start=1):
+            # Pomijamy archiwalne wydarzenia (end_date w przeszłości),
+            # żeby nie pobierać ich ponownie przy każdym uruchomieniu.
+            if _event_is_archived(db, url):
+                logging.debug(
+                    "[%d/%d] Pomijam archiwalne: %s",
+                    index,
+                    len(links),
+                    url,
+                )
+                continue
+
             try:
                 logging.info(
                     "[%d/%d] Pobieram %s",
@@ -378,10 +437,7 @@ def main():
                 if data:
                     save_event(db, data)
                     db.commit()
-                    logging.info(
-                        "Zapisano: %s",
-                        data["title"],
-                    )
+                    logging.info("Zapisano: %s", data["title"])
 
             except (requests.RequestException, ValueError) as exc:
                 db.rollback()
