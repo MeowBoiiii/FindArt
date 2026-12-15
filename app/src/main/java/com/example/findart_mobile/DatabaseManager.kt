@@ -83,6 +83,48 @@ class DatabaseManager(context: Context) {
         }
     }
 
+    fun getCurrentExhibitions(): List<Exhibition> {
+        val database = openDatabase()
+
+        return try {
+            val exhibitions = mutableListOf<Exhibition>()
+
+            val cursor = database.rawQuery(
+                """
+            SELECT id, title, event_type, start_date,
+                   end_date, description, image_url, source_url
+            FROM exhibitions
+            WHERE start_date IS NOT NULL
+            AND date(start_date) <= date('now', 'localtime')
+            AND COALESCE(date(end_date), date(start_date)) >= date('now', 'localtime')
+            ORDER BY date(COALESCE(end_date, start_date)) ASC
+            """.trimIndent(),
+                null
+            )
+
+            cursor.use {
+                while (it.moveToNext()) {
+                    exhibitions.add(
+                        Exhibition(
+                            id = it.getInt(0),
+                            title = it.getString(1),
+                            eventType = it.getString(2),
+                            startDate = it.getString(3),
+                            endDate = it.getString(4),
+                            description = it.getString(5),
+                            imageUrl = it.getString(6),
+                            sourceUrl = it.getString(7)
+                        )
+                    )
+                }
+            }
+
+            exhibitions
+        } finally {
+            database.close()
+        }
+    }
+
     fun getEventTypes(): List<String> {
         val database = openDatabase()
 
